@@ -1,14 +1,12 @@
 name: Build JTV IPA
 
-# Manual dispatch + pull_request (copy repo only — PR CI for the
-# optimisation engagement; production keeps dispatch-only per budget rule).
+# Manual dispatch ONLY (budget rule — never build on push).
 on:
   workflow_dispatch:
-  pull_request:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v4
