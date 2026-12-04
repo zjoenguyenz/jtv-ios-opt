@@ -48,6 +48,13 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
     var onFreshStream: (() async -> StreamInfo?)?
     var onProgress: (Double, Double) -> Void
     var onExit: (Double, Double) -> Void
+    /// Source reputation (1.22.25): fired once when this
+    /// surface's recovery ladders are exhausted and the error
+    /// slate is shown — the served stream's terminal death,
+    /// reported to the resolver shell that owns the outcome
+    /// record. Nil (every construction that does not pass it)
+    /// = exactly today's behaviour.
+    var onGiveUp: (() -> Void)? = nil
     /// v1.22.16 (AutoSub, S-5): the stream's external subtitle
     /// files (`StreamInfo.subtitles` — decoded by the plugin
     /// engine and, until this version, dropped at exactly this
@@ -125,6 +132,7 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
         controller.onClose = onClose
         context.coordinator.onGiveUp = { [weak controller] message, logKind in
             controller?.showError(message: message, logKind: logKind)
+            onGiveUp?()
         }
         // v1.22.16 (AutoSub, S-5): the controller and the raw
         // external tracks follow the same copy-in pattern; the
@@ -270,10 +278,25 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
         // resolve, resuming at the death position; only then the
         // error screen. Start-phase failures keep the transport
         // ladders below — they never reach this (hasPlayed false).
+        // L-28 (1.22.27) exception: a debrid play (patientMode)
+        // dying before the first frame on a connect-class error
+        // takes the fresh-resolve rung straight from
+        // handleFailure, on this ladder's own backoff — the
+        // transport ladders below only swap HOW the same link
+        // is fetched, and the 2026-11-28 log shows that path
+        // ending at the error screen while the source itself
+        // was still alive (the owner's manual retries loaded
+        // and played). The rung re-pulls instead of giving up.
         var freshStreamProvider: (() async -> StreamInfo?)?
         private var hasPlayed = false
         private var recoveryAttempts = 0
         private var isRecovering = false
+        // L-28 (1.22.27): pre-frame auto-refetch state — see
+        // the gated branch in handleFailure(). Bounded: at most
+        // 3 fresh resolves per surface, on the recovery
+        // ladder's own backoff (2 s, then 5 s, then none).
+        private var refetchAttempts = 0
+        private var refetchInFlight = false
         private var lastRecoveryPosition = -1.0
         private var ladderPending = false
         private var materializedFileURL: URL?
@@ -413,6 +436,19 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
             guard let itemError = player?.currentItem?.error else { return nil }
             let error = itemError as NSError
             return "\(error.domain)#\(error.code)"
+        }
+
+        /// L-28 (1.22.27): connect-class deaths — the fetch
+        /// could not connect at all, or timed out before any
+        /// data (cannot-connect -1004, timed-out -1001): the
+        /// signature of a congested/refusing edge in the
+        /// 2026-11-28 log, where the same source loaded fine
+        /// on manual retry. Deliberately NOT -1009 (the device
+        /// is offline — retrying cannot help) and NOT -1003
+        /// (DNS failure can be network-wide).
+        private var isConnectClassDeath: Bool {
+            guard let kind = lastErrorKind() else { return false }
+            return kind == "NSURLErrorDomain#-1004" || kind == "NSURLErrorDomain#-1001"
         }
 
         init(onProgress: @escaping (Double, Double) -> Void, onExit: @escaping (Double, Double) -> Void) {
@@ -648,6 +684,47 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
                 if let item = player?.currentItem { armStallTimer(for: item) }
                 return
             }
+            // L-28 (1.22.27): an auto-refetch is in flight —
+            // wait for it instead of walking ladders underneath
+            // it (the synthPending idiom above).
+            if refetchInFlight {
+                if let item = player?.currentItem { armStallTimer(for: item) }
+                return
+            }
+            // L-28 (1.22.27): debrid play, dead before the
+            // first frame, on a connect-class error — the
+            // 2026-11-28 TorBox deaths: the HLS fetch could not
+            // connect (edge congested/refusing under the
+            // owner's fast scrubbing), the ladders below only
+            // re-fetch the SAME link the same ways, and the old
+            // flow ended at the error screen even though the
+            // source was alive — the owner's manual retries
+            // loaded and played. So re-pull: a completely fresh
+            // resolve (which is what his manual re-tap did —
+            // each resolve mints a fresh link), on the recovery
+            // ladder's own backoff so a congested edge gets
+            // breathing room: 2 s before attempt 1, 5 s before
+            // attempt 2, none before attempt 3. Bounded to 3
+            // attempts; every other death keeps the ladders
+            // below exactly as before.
+            if patientMode, !hasPlayed, isConnectClassDeath {
+                if refetchAttempts < 3, freshStreamProvider != nil {
+                    refetchAttempts += 1
+                    refetchInFlight = true
+                    let attempt = refetchAttempts
+                    DiagLog.log("player-av", "auto-refetch attempt=\(attempt) host=\(sourceURL?.host ?? "?")")
+                    // Swift 6: single @MainActor task with the
+                    // ladder's own backoff shape (beginRecovery).
+                    Task { @MainActor [weak self] in
+                        if attempt < 3 {
+                            try? await Task.sleep(nanoseconds: attempt == 1 ? 2_000_000_000 : 5_000_000_000)
+                        }
+                        guard let self, self.refetchInFlight else { return }
+                        self.performFreshResolve()
+                    }
+                    return
+                }
+            }
             if synthStage == 1, let fileURL = synthFileURL {
                 synthStage = 2
                 swapItem(AVPlayerItem(url: fileURL))
@@ -739,17 +816,31 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
                 return
             }
             // Last rung: a completely fresh resolve of the episode.
-            guard let provider = freshStreamProvider else {
+            guard freshStreamProvider != nil else {
                 isRecovering = false
                 onGiveUp?(lastErrorText(), lastErrorKind())
                 return
             }
-            // Swift 6: single @MainActor task (see the recovery
-            // task above for why the nested shape is rejected).
+            performFreshResolve()
+        }
+
+        /// One completely fresh resolve + swap, shared by the
+        /// recovery ladder's last rung above and the L-28
+        /// auto-refetch branch in handleFailure(). Swift 6:
+        /// single @MainActor task (see the recovery task above
+        /// for why the nested shape is rejected).
+        private func performFreshResolve() {
+            guard let provider = freshStreamProvider else {
+                isRecovering = false
+                refetchInFlight = false
+                onGiveUp?(lastErrorText(), lastErrorKind())
+                return
+            }
             Task { @MainActor [weak self] in
                 let fresh = await provider()
                 guard let self else { return }
                 self.isRecovering = false
+                self.refetchInFlight = false
                 guard let fresh, let freshURL = fresh.streamURL, !fresh.useCompatEngine else {
                     self.onGiveUp?(self.lastErrorText(), self.lastErrorKind())
                     return
@@ -1929,6 +2020,15 @@ struct PlayerView: View {
     var onSwitchSource: ((Episode) -> Void)?
     /// v1.22.6: close, owned by the resolver screen.
     var onClose: (() -> Void)?
+    /// Source reputation (1.22.25): the first progress report
+    /// (the surface's first-frame signal) and the terminal
+    /// give-up, reported to the resolver shell, which owns the
+    /// start stamp and the serving-plugin attribution. Both
+    /// nil by default — every other construction site keeps
+    /// exactly today's behaviour.
+    var onFirstProgress: (() -> Void)? = nil
+    var onPlaybackFailure: (() -> Void)? = nil
+    @State private var didReportFirstProgress = false
 
     /// v1.22.16 (AutoSub, S-5): the AutoSub controller for the
     /// AV surface — created here (main actor, per the
@@ -1974,8 +2074,15 @@ struct PlayerView: View {
                               case .video(let fresh) = resolution else { return nil }
                         return fresh
                     },
-                    onProgress: { save(position: $0, duration: $1, force: false, into: historyStore) },
+                    onProgress: {
+                        if !didReportFirstProgress {
+                            didReportFirstProgress = true
+                            onFirstProgress?()
+                        }
+                        save(position: $0, duration: $1, force: false, into: historyStore)
+                    },
                     onExit: { save(position: $0, duration: $1, force: true, into: historyStore) },
+                    onGiveUp: { onPlaybackFailure?() },
                     subtitles: stream.subtitles,
                     autosub: autosub
                 )
@@ -2361,6 +2468,14 @@ struct PlaybackResolverView: View {
     /// screen disappears, so an abandoned chain stops its work
     /// and can never land a phase after the user has moved on.
     @State private var resolveTask: Task<Void, Never>?
+    /// Source reputation (1.22.25, DESIGN §3.2): the current
+    /// attempt's resolve-start stamp — the surfaces report
+    /// first progress up, and the shell computes
+    /// start-to-first-frame from it. The two flags keep one
+    /// attempt to at most one success and one failure record.
+    @State private var resolveStartedAt: Date?
+    @State private var reputationSuccessRecorded = false
+    @State private var reputationFailureRecorded = false
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -2396,9 +2511,9 @@ struct PlaybackResolverView: View {
                 .padding(24)
             case .video(let stream):
                 if stream.useCompatEngine {
-                    KSPlayerView(stream: stream, request: activeRequest, historyRequest: historyRequest, onSwitchSource: { switchSource(to: $0) }, onClose: { dismiss() })
+                    KSPlayerView(stream: stream, request: activeRequest, historyRequest: historyRequest, onSwitchSource: { switchSource(to: $0) }, onClose: { dismiss() }, onFirstProgress: { recordFirstFrame() }, onPlaybackFailure: { recordTerminalFailure() })
                 } else {
-                    PlayerView(stream: stream, request: activeRequest, historyRequest: historyRequest, onSwitchSource: { switchSource(to: $0) }, onClose: { dismiss() })
+                    PlayerView(stream: stream, request: activeRequest, historyRequest: historyRequest, onSwitchSource: { switchSource(to: $0) }, onClose: { dismiss() }, onFirstProgress: { recordFirstFrame() }, onPlaybackFailure: { recordTerminalFailure() })
                 }
             case .manga(let stream):
                 MangaReaderView(
@@ -2665,12 +2780,58 @@ struct PlaybackResolverView: View {
         resolveTask?.cancel()
         resolveGeneration += 1
         let generation = resolveGeneration
+        // Reputation: a fresh attempt gets a fresh outcome slate.
+        reputationSuccessRecorded = false
+        reputationFailureRecorded = false
         resolveTask = Task { await resolve(generation: generation) }
+    }
+
+    // MARK: - Source reputation feeds (DESIGN §3.2)
+
+    /// The debrid provider pseudo-id that served the current
+    /// stream, on the hash path only — DebridResolver remembers
+    /// it at logServed; cleared at every resolve start below so
+    /// a stale provider can never be credited with a later play.
+    private var servingDebridProvider: String? {
+        activeRequest.episode.id.hasPrefix("jtvhash:") ? DebridResolver.lastServedProvider : nil
+    }
+
+    /// First frame reached (the surfaces' first progress
+    /// report): record the start-to-first-frame success against
+    /// the SERVING plugin — activeRequest.pluginId, which the
+    /// fallback serve already swapped to the serving plugin —
+    /// and against the serving debrid provider on the hash path.
+    private func recordFirstFrame() {
+        guard !reputationSuccessRecorded else { return }
+        reputationSuccessRecorded = true
+        let ms = resolveStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+        SourceReputation.shared.recordSuccess(key: activeRequest.pluginId, firstFrameMs: ms)
+        if let provider = servingDebridProvider {
+            SourceReputation.shared.recordSuccess(key: "debrid:\(provider)", firstFrameMs: ms)
+        }
+    }
+
+    /// A served stream died terminally (surface give-up):
+    /// record the failure against the serving plugin / provider.
+    /// (A resolve that never served is NOT recorded here — it is
+    /// a resolve statistic, per DESIGN §3.2's tier separation.)
+    private func recordTerminalFailure() {
+        guard !reputationFailureRecorded else { return }
+        reputationFailureRecorded = true
+        SourceReputation.shared.recordFailure(key: activeRequest.pluginId)
+        if let provider = servingDebridProvider {
+            SourceReputation.shared.recordFailure(key: "debrid:\(provider)")
+        }
     }
 
     private func resolve(generation: Int) async {
         phase = .resolving
         historyRequest = nil
+        // Reputation: stamp this attempt's start (the
+        // first-frame computation's zero) and clear any stale
+        // serving-provider memory before the chain can set it.
+        resolveStartedAt = Date()
+        DebridResolver.lastServedProvider = nil
         debridWaitBox.begin(generation: generation)
         do {
             // v1.22: a hard deadline on the resolver screen for
@@ -2760,6 +2921,13 @@ struct PlaybackResolverView: View {
             // the error kind beside the resolve chain's own
             // lines.
             DiagLog.log("resolve", "resolver failed plugin=\(activeRequest.pluginId) kind=\((error as NSError).domain)#\((error as NSError).code)")
+            // Reputation: NO play outcome is recorded here
+            // (gate correction R1). A resolve that never served
+            // a stream is a RESOLVE outcome — the MovieService
+            // defer already records it as resolve statistics,
+            // and DESIGN §3.2 keeps the tier playback-pure:
+            // play failures come only from the surfaces'
+            // give-up funnels, where a served stream died.
             phase = .failed(error.localizedDescription)
         }
     }
